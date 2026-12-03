@@ -46,9 +46,18 @@ farm> .\stop.ps1      # kills the supervisor tree only, never the service-manage
 ## hop-keykeeper
 
 ```
-python hop_keykeeper.py                # normal tick, safe to run every 2 minutes
+python hop_keykeeper.py                # normal tick, safe to run every minute
 python hop_keykeeper.py --force-rotate # rotate now
 ```
+
+Manual, instant rotation (no waiting for the scheduler):
+
+```
+python rotate_now.py      # or just double-click rotate_now.cmd on Windows
+```
+
+It rewrites the pool with the newest harvested key, reloads hop, waits for the
+provider to report the new key, and prints the active key.
 
 Task Scheduler example:
 
