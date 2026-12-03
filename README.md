@@ -55,7 +55,7 @@ Task Scheduler example:
 ```
 schtasks /create /tn "opencode-hop-keykeeper" ^
   /tr "\"C:\Path\To\python.exe\" \"C:\Path\To\hop_keykeeper.py\"" ^
-  /sc minute /mo 2 /f
+  /sc minute /mo 1 /f
 ```
 
 What a tick does:
@@ -78,7 +78,7 @@ Env vars:
 | `HOP_POOL_FILE` | `<config>/tjk-hop-pool.txt` |
 | `HOP_HARVEST_KEYS` | `<config>/tjk-hop-harvest/API-Keys-TokenHarbor.txt` |
 | `HOP_DB` | `<share>/opencode-hop.db` |
-| `HOP_USAGE_LIMIT` | `300` |
+| `HOP_USAGE_LIMIT` | `3` |
 | `HOP_KEEPER_STATE` / `HOP_KEEPER_LOG` | next to the script |
 
 ## How rotation works
@@ -86,7 +86,8 @@ Env vars:
 - The hop service reads the provider key from the **first** `thk` line of the pool file.
 - A limited key goes into a cooldown map until its `retryAfter` time, so it is never picked again while limited.
 - The next key is the **newest** harvested key (bottom of the harvest file), not the next line of the pool.
-- After rewriting the pool, the keeper calls `opencode-hop reload` and verifies `/api/provider` reports the new key; if not, it restores the previous one.
+- After rewriting the pool, the keeper calls `opencode-hop reload` and waits up to ~30 s for `/api/provider` to report the new key. Hop can briefly return no/old provider data while settling, so a short check would falsely report failure.
+- If verification is still pending, the new key is left in the pool and marked `pendingKey`; the next tick rechecks it instead of reverting to a possibly rate-limited key.
 - If no fresh key exists yet, it does nothing and waits for the farm to produce more.
 
 ## Notes

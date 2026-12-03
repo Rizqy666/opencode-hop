@@ -42,7 +42,7 @@ DB = Path(os.environ.get("HOP_DB", SHARE_DIR / "opencode-hop.db"))
 STATE = Path(os.environ.get("HOP_KEEPER_STATE", Path(__file__).with_name("hop_keykeeper_state.json")))
 LOG = Path(os.environ.get("HOP_KEEPER_LOG", Path(__file__).with_name("hop_keykeeper.log")))
 
-USAGE_LIMIT = int(os.environ.get("HOP_USAGE_LIMIT", "300"))  # rotate before quota runs out
+USAGE_LIMIT = int(os.environ.get("HOP_USAGE_LIMIT", "3"))  # rotate early, before quota runs out
 RATE_WINDOW_MS = int(os.environ.get("HOP_RATE_WINDOW_MS", str(30 * 60_000)))
 STALE_RETRY_MS = int(os.environ.get("HOP_STALE_RETRY_MS", str(10 * 60_000)))
 KEY_RE = re.compile(r"thk_live_[A-Za-z0-9_-]+")
@@ -161,6 +161,17 @@ def pick_candidate(current: str | None, cooldown: dict) -> str | None:
     return None
 
 
+def pool_first_thk() -> str | None:
+    try:
+        for line in POOL.read_text(encoding="utf-8", errors="replace").splitlines():
+            match = KEY_RE.search(line)
+            if match:
+                return match.group(0)
+    except OSError:
+        pass
+    return None
+
+
 def write_pool_first(key: str) -> bool:
     try:
         lines = POOL.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -185,14 +196,19 @@ def write_pool_first(key: str) -> bool:
     return False
 
 
-def reload_and_verify(key: str) -> bool:
+def reload_and_verify(key: str, attempts: int = 15, delay: float = 2.0) -> bool:
+    """Reload hop, then wait for /api/provider to actually report the new key.
+
+    The provider endpoint can briefly return nothing/old data while hop settles
+    after a reload, so a short check would wrongly report a failed rotation.
+    """
     try:
         run_hop("reload", timeout=30)
     except (OSError, subprocess.TimeoutExpired) as exc:
         log(f"reload failed: {exc}")
         return False
-    for _ in range(3):
-        time.sleep(1)
+    for _ in range(attempts):
+        time.sleep(delay)
         if provider_key() == key:
             return True
     return False
@@ -211,10 +227,10 @@ def rotate(current: str | None, state: dict) -> str | None:
         state["usageAtRotation"] = 0
         log(f"rotated provider key -> {candidate[:20]}...")
         return candidate
-    log(f"rotation to {candidate[:20]}... did not take effect; restoring")
-    if current:
-        write_pool_first(current)
-        reload_and_verify(current)
+    # Do NOT restore the (possibly rate-limited) key here. The new key is
+    # already in the pool; leave it pending and verify on the next tick.
+    state["pendingKey"] = candidate
+    log(f"rotation to {candidate[:20]}... written to pool, verification pending")
     return None
 
 
@@ -304,6 +320,33 @@ def main() -> int:
     if not current:
         log("provider key unavailable; service down?")
         return 0
+
+    # A rotation may have landed in the pool but not yet shown up in the
+    # provider endpoint. Finish that first, before considering another one.
+    pending = state.get("pendingKey")
+    if pending:
+        if current == pending:
+            del state["pendingKey"]
+            state["key"] = pending
+            state["rotatedAt"] = now
+            state["usageAtRotation"] = 0
+            log(f"pending rotation verified -> {pending[:20]}...")
+        else:
+            log(f"rechecking pending rotation -> {pending[:20]}...")
+            if pool_first_thk() != pending:
+                write_pool_first(pending)
+            if reload_and_verify(pending):
+                del state["pendingKey"]
+                state["key"] = pending
+                state["rotatedAt"] = now
+                state["usageAtRotation"] = 0
+                log(f"pending rotation now visible -> {pending[:20]}...")
+                current = pending
+            else:
+                log("pending rotation not visible yet; retrying next tick")
+                state["lastCheck"] = now
+                save_state(state)
+                return 0
 
     adopted = False
     if state.get("key") != current:
