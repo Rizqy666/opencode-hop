@@ -1,0 +1,11 @@
+# runtime output, never commit
+__pycache__/
+*.pyc
+*.log
+hop_keykeeper_state.json
+hop_keykeeper_state.tmp
+supervisor.log
+thhome-*/
+w*-a*.out.log
+w*-a*.err.log
+pool*.tmp
