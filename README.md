@@ -4,8 +4,8 @@ Small utilities that run alongside [opencode-hop](https://github.com/Rizqy666/op
 
 | Folder | What it does |
 | --- | --- |
-| `farm/` | Parallel TokenHarbor signup supervisor. Runs N workers, each bound to its own WARP HTTP proxy, kills any worker that hits the mailbox rate limit, and rotates the proxy instead of waiting. |
-| `hop-keykeeper/` | Keeps the hop chat provider on a fresh TokenHarbor key: rotates before the free-tier quota runs out, and on a `provider.rate-limit` retry it swaps the key and interrupts the stuck session instead of letting the TUI wait ~1 hour. |
+| `farm/` | Parallel TokenHarbor signup supervisor. Runs N workers, each bound to its own WARP HTTP proxy, kills any worker that hits the mailbox rate limit, and rotates the proxy instead of waiting. It pauses every worker while the TUI has been quiet for `HOP_IDLE_MS`, so an unused session burns no Chrome RAM. |
+| `hop-keykeeper/` | Keeps the hop chat provider on a fresh TokenHarbor key: rotates before the free-tier quota runs out, and on a `provider.rate-limit` retry it swaps the key instead of letting the TUI wait ~1 hour. Its companion `import_keys.py` loads harvested keys as OpenCode **credentials**, so the bundled `opencode-multi-account` plugin can rotate them in-process with no server reload. |
 
 Nothing here stores API keys, proxy credentials, or the hop service password. Everything is read from files the hop/farm already writes, or from env vars.
 
@@ -37,6 +37,7 @@ farm> .\stop.ps1      # kills the supervisor tree only, never the service-manage
 | `HOP_MAIL_HOOK` | `./mail_route.cjs` | preload hook path |
 | `HOP_PORTS` | `52001-52019` | proxy ports, ranges and comma lists allowed |
 | `HOP_SLOTS` | `3` | parallel workers |
+| `HOP_IDLE_MS` | `600000` | stop workers while the TUI has been quiet this long; the keeper writes the heartbeat to `activity.ts` in `HOP_PAR_DIR` |
 | `HOP_WORKER_ARGS` | `--provider tokenharbor --bulk 991 --now` | worker CLI args |
 | `HOP_LIMIT_COOLDOWN_MS` | `240000` | cool a port this long after a mailbox 429 |
 | `TH_MAIL_RES_PROXY` | *(empty)* | optional residential proxy used only for mailbox creation |
@@ -58,6 +59,21 @@ python rotate_now.py      # or just double-click rotate_now.cmd on Windows
 
 It rewrites the pool with the newest harvested key, reloads hop, waits for the
 provider to report the new key, and prints the active key.
+
+**Prefer the credential path.** `import_keys.py` registers every harvested key
+that is not yet a saved OpenCode credential for the provider. The bundled
+`opencode-multi-account` plugin then switches the active credential on a 429
+(~1s retry, **no `reload`**), so the chat is never cancelled by a hop restart.
+
+```
+python import_keys.py            # add newly harvested keys as credentials
+                                 # env: HOP_IMPORT_MAX (default 400),
+                                 #      HOP_IMPORT_ACTIVATE=1 to switch now
+```
+
+Windows hidden launchers (no console flash) for Task Scheduler:
+`run_hidden.vbs` (keeper tick) and `import_hidden.vbs` (importer) run their
+Python script under `pythonw.exe` via `wscript.exe`.
 
 Task Scheduler example:
 
@@ -88,6 +104,9 @@ Env vars:
 | `HOP_HARVEST_KEYS` | `<config>/tjk-hop-harvest/API-Keys-TokenHarbor.txt` |
 | `HOP_DB` | `<share>/opencode-hop.db` |
 | `HOP_USAGE_LIMIT` | `3` |
+| `HOP_ACTIVITY_FILE` | `<config>/tjk-hop-harvest-par/activity.ts` |
+| `HOP_ROTATE_AWAY_COOLDOWN_MS` | `600000` |
+| `HOP_KEEPER_INTERRUPT` | `1` (set `0` to never interrupt a stuck session) |
 | `HOP_KEEPER_STATE` / `HOP_KEEPER_LOG` | next to the script |
 
 ## How rotation works

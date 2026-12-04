@@ -39,12 +39,25 @@ HARVEST = Path(
     os.environ.get("HOP_HARVEST_KEYS", CONFIG_DIR / "tjk-hop-harvest" / "API-Keys-TokenHarbor.txt")
 )
 DB = Path(os.environ.get("HOP_DB", SHARE_DIR / "opencode-hop.db"))
+# Newest assistant-message time, written here so the parallel harvester can
+# pause itself whenever the TUI has been quiet for a while (no RAM burned idle).
+ACTIVITY = Path(
+    os.environ.get("HOP_ACTIVITY_FILE", CONFIG_DIR / "tjk-hop-harvest-par" / "activity.ts")
+)
 STATE = Path(os.environ.get("HOP_KEEPER_STATE", Path(__file__).with_name("hop_keykeeper_state.json")))
 LOG = Path(os.environ.get("HOP_KEEPER_LOG", Path(__file__).with_name("hop_keykeeper.log")))
 
 USAGE_LIMIT = int(os.environ.get("HOP_USAGE_LIMIT", "3"))  # rotate early, before quota runs out
 RATE_WINDOW_MS = int(os.environ.get("HOP_RATE_WINDOW_MS", str(30 * 60_000)))
 STALE_RETRY_MS = int(os.environ.get("HOP_STALE_RETRY_MS", str(10 * 60_000)))
+# After a usage-triggered rotation, keep the outgoing key out of the picker for
+# a while so it spreads across the whole fresh pool instead of ping-ponging
+# between the same two newest keys (which burns them out fast -> 429s).
+ROTATE_AWAY_COOLDOWN_MS = int(os.environ.get("HOP_ROTATE_AWAY_COOLDOWN_MS", str(10 * 60_000)))
+# HOP_KEEPER_INTERRUPT=0 makes the keeper rotate the key but never interrupt a
+# session that is waiting out a rate-limit retry. The running turn is then left
+# to OpenCode's own retry instead of being cancelled mid-answer.
+INTERRUPT_ON_LIMIT = os.environ.get("HOP_KEEPER_INTERRUPT", "1").strip() != "0"
 KEY_RE = re.compile(r"thk_live_[A-Za-z0-9_-]+")
 
 
@@ -105,12 +118,16 @@ def run_hop(*args: str, timeout: int = 45) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     if password:
         env["OPENCODE_PASSWORD"] = password
+    # CREATE_NO_WINDOW (0x08000000) stops the console helper `opencode-hop.exe`
+    # from flashing a window when this keeper runs with no console of its own.
+    creationflags = 0x08000000 if os.name == "nt" else 0
     return subprocess.run(
         [HOP_EXE, "--server", url, *args],
         capture_output=True,
         text=True,
         timeout=timeout,
         env=env,
+        creationflags=creationflags,
     )
 
 
@@ -203,7 +220,7 @@ def reload_and_verify(key: str, attempts: int = 15, delay: float = 2.0) -> bool:
     after a reload, so a short check would wrongly report a failed rotation.
     """
     try:
-        run_hop("reload", timeout=30)
+        run_hop("reload", timeout=90)
     except (OSError, subprocess.TimeoutExpired) as exc:
         log(f"reload failed: {exc}")
         return False
@@ -222,9 +239,15 @@ def rotate(current: str | None, state: dict) -> str | None:
     if not write_pool_first(candidate):
         return None
     if reload_and_verify(candidate):
+        now = int(time.time() * 1000)
         state["key"] = candidate
-        state["rotatedAt"] = int(time.time() * 1000)
+        state["rotatedAt"] = now
         state["usageAtRotation"] = 0
+        # Do not let the picker bounce straight back to the key we just left.
+        # max() keeps any longer rate-limit cooldown already recorded for it.
+        if current:
+            cooldown = state.setdefault("cooldown", {})
+            cooldown[current] = max(cooldown.get(current, 0), now + ROTATE_AWAY_COOLDOWN_MS)
         log(f"rotated provider key -> {candidate[:20]}...")
         return candidate
     # Do NOT restore the (possibly rate-limited) key here. The new key is
@@ -232,6 +255,34 @@ def rotate(current: str | None, state: dict) -> str | None:
     state["pendingKey"] = candidate
     log(f"rotation to {candidate[:20]}... written to pool, verification pending")
     return None
+
+
+def write_activity() -> None:
+    """Publish the newest assistant-message time for the harvest supervisor.
+
+    The supervisor stops all workers (and their Chrome trees) once this stamp is
+    older than its idle window, so an unused TUI costs no background RAM.
+    """
+    try:
+        con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=5)
+        try:
+            row = con.execute(
+                "select max(time_created) from session_message where type='assistant'"
+            ).fetchone()
+            ts = int(row[0] or 0)
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return
+    if ts <= 0:
+        return
+    try:
+        ACTIVITY.parent.mkdir(parents=True, exist_ok=True)
+        tmp = ACTIVITY.with_suffix(".tmp")
+        tmp.write_text(str(ts), encoding="utf-8")
+        os.replace(tmp, ACTIVITY)
+    except OSError:
+        pass
 
 
 def usage_since(rotated_at: int) -> int:
@@ -312,6 +363,7 @@ def interrupt(session_id: str) -> None:
 
 def main() -> int:
     force = "--force-rotate" in sys.argv
+    write_activity()
     state = load_state()
     now = int(time.time() * 1000)
     since = int(state.get("lastCheck") or (now - RATE_WINDOW_MS))
@@ -367,8 +419,11 @@ def main() -> int:
     stale = [item for item in limits if now - item[3] > STALE_RETRY_MS]
     for session_id, _msg_id, _retry_at, _created in stale:
         if session_busy(session_id):
-            log(f"clearing stale stuck session {session_id}")
-            interrupt(session_id)
+            if INTERRUPT_ON_LIMIT:
+                log(f"clearing stale stuck session {session_id}")
+                interrupt(session_id)
+            else:
+                log(f"leaving stale retry session {session_id} to OpenCode (interrupt disabled)")
     if fresh:
         for _session_id, _msg_id, retry_at, _created in fresh:
             cooldown[current] = max(cooldown.get(current, 0), retry_at)
@@ -387,7 +442,7 @@ def main() -> int:
 
     if reason:
         new_key = rotate(current, state)
-        if new_key:
+        if new_key and INTERRUPT_ON_LIMIT:
             # clear pending retries now that a fresh key is live
             for session_id, _msg_id, _retry_at, _created in fresh:
                 if session_busy(session_id):

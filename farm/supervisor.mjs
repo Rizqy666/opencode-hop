@@ -22,6 +22,20 @@ const LIMIT_COOLDOWN_MS = Number(process.env.HOP_LIMIT_COOLDOWN_MS || 240000);
 const DEAD_PROXY_COOLDOWN_MS = Number(process.env.HOP_DEAD_PROXY_COOLDOWN_MS || 60000);
 const SUP_LOG = path.join(PAR, 'supervisor.log');
 
+// Pause all harvesting (and its Chrome trees) while the TUI is quiet. The
+// keykeeper writes ACTIVITY with the newest assistant-message time; a missing
+// or unreadable file means "assume active", so a fresh install still harvests.
+const ACTIVITY = path.join(PAR, 'activity.ts');
+const IDLE_MS = Number(process.env.HOP_IDLE_MS || 10 * 60_000);
+let idle = false;
+function userActive() {
+  try {
+    const ts = Number(fs.readFileSync(ACTIVITY, 'utf8').trim());
+    if (!ts) return true;
+    return Date.now() - ts < IDLE_MS;
+  } catch { return true; }
+}
+
 function parsePorts(spec) {
   const out = [];
   for (const part of spec.split(',')) {
@@ -212,9 +226,21 @@ function onLines(slot, text) {
   }
 }
 
-log(`supervisor started; ports=${PORTS.join(',')} slots=${SLOTS}`);
+log(`supervisor started; ports=${PORTS.join(',')} slots=${SLOTS} idleMs=${IDLE_MS}`);
 
 setInterval(() => {
+  if (!userActive()) {
+    if (!idle) {
+      idle = true;
+      log('idle: TUI quiet -> pausing harvest (workers + Chrome stopped)');
+    }
+    for (const slot of slots) stopSlot(slot, 'idle');
+    return;
+  }
+  if (idle) {
+    idle = false;
+    log('active: TUI in use -> resuming harvest');
+  }
   for (const slot of slots) {
     const text = readNew(slot);
     if (text) onLines(slot, text);
