@@ -69,6 +69,7 @@ schtasks /create /tn "opencode-hop-keykeeper" ^
 
 What a tick does:
 
+0. if there was no TokenHarbor chat in the last 30 minutes (and no pending rotation), it exits immediately without launching any hop CLI process — so it is effectively idle when you are not using opencode-hop,
 1. reads the provider key from `GET /api/provider` (service URL/password from `service-hop.json`),
 2. adopts the key into `hop_keykeeper_state.json` on first run,
 3. looks for **fresh** `provider.rate-limit` retries in the hop DB:
@@ -88,6 +89,7 @@ Env vars:
 | `HOP_HARVEST_KEYS` | `<config>/tjk-hop-harvest/API-Keys-TokenHarbor.txt` |
 | `HOP_DB` | `<share>/opencode-hop.db` |
 | `HOP_USAGE_LIMIT` | `3` |
+| `HOP_IDLE_WINDOW_MS` | `1800000` (30 min) | skip ticks when no TokenHarbor chat happened in this window |
 | `HOP_KEEPER_STATE` / `HOP_KEEPER_LOG` | next to the script |
 
 ## How rotation works
