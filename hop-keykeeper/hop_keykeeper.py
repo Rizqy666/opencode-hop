@@ -45,7 +45,6 @@ LOG = Path(os.environ.get("HOP_KEEPER_LOG", Path(__file__).with_name("hop_keykee
 USAGE_LIMIT = int(os.environ.get("HOP_USAGE_LIMIT", "3"))  # rotate early, before quota runs out
 RATE_WINDOW_MS = int(os.environ.get("HOP_RATE_WINDOW_MS", str(30 * 60_000)))
 STALE_RETRY_MS = int(os.environ.get("HOP_STALE_RETRY_MS", str(10 * 60_000)))
-IDLE_WINDOW_MS = int(os.environ.get("HOP_IDLE_WINDOW_MS", str(30 * 60_000)))
 KEY_RE = re.compile(r"thk_live_[A-Za-z0-9_-]+")
 
 
@@ -112,7 +111,6 @@ def run_hop(*args: str, timeout: int = 45) -> subprocess.CompletedProcess:
         text=True,
         timeout=timeout,
         env=env,
-        creationflags=CREATE_NO_WINDOW,
     )
 
 
@@ -312,59 +310,11 @@ def interrupt(session_id: str) -> None:
         log(f"interrupt error: {exc}")
 
 
-CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
-
-
-def hop_running() -> bool:
-    """True when any opencode-hop process is present."""
-    if os.name != "nt":
-        return True
-    try:
-        proc = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq opencode-hop.exe", "/NH"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            creationflags=CREATE_NO_WINDOW,
-        )
-        return "opencode-hop.exe" in proc.stdout.lower()
-    except Exception:
-        return True
-
-
-def has_recent_chat(now: int) -> bool:
-    """True when a TokenHarbor chat happened recently.
-
-    Used to skip the whole tick (no hop CLI subprocesses at all) while the user
-    is not actually using opencode-hop.
-    """
-    try:
-        con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=5)
-        try:
-            row = con.execute(
-                "select 1 from session_message "
-                "where type='assistant' and time_created > ? "
-                "and data like '%\"providerID\":\"tokenharbor\"%' limit 1",
-                (now - IDLE_WINDOW_MS,),
-            ).fetchone()
-            return bool(row)
-        finally:
-            con.close()
-    except sqlite3.Error:
-        return True  # be safe: keep working if the DB check fails
-
-
 def main() -> int:
     force = "--force-rotate" in sys.argv
     state = load_state()
     now = int(time.time() * 1000)
     since = int(state.get("lastCheck") or (now - RATE_WINDOW_MS))
-
-    # Idle guard: don't even talk to hop unless it's actually running and was
-    # used recently. This keeps scheduled ticks invisible when hop is not in use.
-    if not force and not state.get("pendingKey"):
-        if not hop_running() or not has_recent_chat(now):
-            return 0
 
     current = provider_key()
     if not current:
