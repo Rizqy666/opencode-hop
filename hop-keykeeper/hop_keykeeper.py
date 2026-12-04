@@ -112,6 +112,7 @@ def run_hop(*args: str, timeout: int = 45) -> subprocess.CompletedProcess:
         text=True,
         timeout=timeout,
         env=env,
+        creationflags=CREATE_NO_WINDOW,
     )
 
 
@@ -311,6 +312,26 @@ def interrupt(session_id: str) -> None:
         log(f"interrupt error: {exc}")
 
 
+CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+
+def hop_running() -> bool:
+    """True when any opencode-hop process is present."""
+    if os.name != "nt":
+        return True
+    try:
+        proc = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq opencode-hop.exe", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        return "opencode-hop.exe" in proc.stdout.lower()
+    except Exception:
+        return True
+
+
 def has_recent_chat(now: int) -> bool:
     """True when a TokenHarbor chat happened recently.
 
@@ -339,10 +360,11 @@ def main() -> int:
     now = int(time.time() * 1000)
     since = int(state.get("lastCheck") or (now - RATE_WINDOW_MS))
 
-    # Idle guard: avoid spawning hop CLI processes every minute when nobody is
-    # chatting. A pending rotation or an explicit --force-rotate still runs.
-    if not force and not state.get("pendingKey") and not has_recent_chat(now):
-        return 0
+    # Idle guard: don't even talk to hop unless it's actually running and was
+    # used recently. This keeps scheduled ticks invisible when hop is not in use.
+    if not force and not state.get("pendingKey"):
+        if not hop_running() or not has_recent_chat(now):
+            return 0
 
     current = provider_key()
     if not current:

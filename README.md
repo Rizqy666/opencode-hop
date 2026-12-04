@@ -59,17 +59,29 @@ python rotate_now.py      # or just double-click rotate_now.cmd on Windows
 It rewrites the pool with the newest harvested key, reloads hop, waits for the
 provider to report the new key, and prints the active key.
 
-Task Scheduler example:
+Hidden Task Scheduler example (no console flash, runs only while hop is open):
 
+```powershell
+$pyw = "C:\Path\To\pythonw.exe"
+$script = "C:\Path\To\hop_keykeeper.py"
+$a = New-ScheduledTaskAction -Execute $pyw -Argument "`"$script`""
+$t = New-ScheduledTaskTrigger -Once -At (Get-Date).Date.AddSeconds(30) `
+       -RepetitionInterval (New-TimeSpan -Minutes 1) `
+       -RepetitionDuration (New-TimeSpan -Days 3650)
+$s = New-ScheduledTaskSettingsSet -Hidden
+$p = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" `
+       -LogonType Interactive -RunLevel Limited
+Register-ScheduledTask -TaskName "opencode-hop-keykeeper" -Action $a `
+  -Trigger $t -Settings $s -Principal $p -Force
 ```
-schtasks /create /tn "opencode-hop-keykeeper" ^
-  /tr "\"C:\Path\To\python.exe\" \"C:\Path\To\hop_keykeeper.py\"" ^
-  /sc minute /mo 1 /f
-```
+
+For the farm, point its task at `farm/start_hidden.vbs` via `wscript.exe //B //Nologo`
+instead of calling `powershell.exe` directly; the VBS calls `start.ps1` with
+window style 0 so no PowerShell/cmd window appears.
 
 What a tick does:
 
-0. if there was no TokenHarbor chat in the last 30 minutes (and no pending rotation), it exits immediately without launching any hop CLI process — so it is effectively idle when you are not using opencode-hop,
+0. if opencode-hop is not running, or there was no TokenHarbor chat in the last 30 minutes (and no pending rotation), it exits immediately without launching any hop CLI process — so no python process is visible when you are not using opencode-hop,
 1. reads the provider key from `GET /api/provider` (service URL/password from `service-hop.json`),
 2. adopts the key into `hop_keykeeper_state.json` on first run,
 3. looks for **fresh** `provider.rate-limit` retries in the hop DB:
